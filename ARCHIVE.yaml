@@ -1,0 +1,81 @@
+# Recorte de distribuição (independente de .gitignore); bootstrap Git shallow
+# considera apenas a árvore versionada.
+# Duas listas, nesta ordem. Não há terceira regra nem chave escondida.
+#
+#   1. exclude — poda a varredura. O que casa aqui nunca é visitado, então nada
+#      abaixo dele pode ser reabilitado por um include.
+#   2. include — seleciona por glob. Padrão sem `/` casa pelo nome em qualquer
+#      profundidade (`*.js` = todo .js); com `/` fica ancorado na raiz (`docs/**`).
+#
+# Invariantes do código, não do manifesto:
+#   - todo arquivo da raiz entra, com ou sem extensão (`VERSION`, `.gitignore`);
+#   - pack ignora diretórios ocultos (`.*/`) em qualquer profundidade; somente
+#     include que nomeia cada diretório oculto reabilita seus arquivos. `**`
+#     e `*.js` não são exceções; use `.config/**` ou `**/.config/**`.
+#     exclude explícito e proteções internas continuam soberanos;
+#   - pack materializa links de arquivos (inclusive contratos externos), ignora
+#     links de diretórios e percorre submódulos; .git e chaves nunca entram;
+#   - bootstrap Git mantém suas próprias restrições de links e submódulos;
+#   - caminhos internos (updates, archive, chats, .git, .agent, .sprint,
+#     .registry, .utest, node_modules), `**/manifests/**` e `.env*`
+#     continuam barrados no código, mesmo se listados no include; pack permite
+#     somente .federation/contracts/** da área de federação;
+#   - somente o bootstrap Git exige árvore limpa e target filtrado; pack/archive
+#     lê o estado em disco e não exige commit nem inclui histórico Git;
+#   - este arquivo viaja dentro do pacote, para o recorte ser auditável.
+#
+# Uso neste projeto: scraps pack .
+# Gera ../llm.asm.tar.zst com fontes, documentação e assets; não leva pesos,
+# datasets baixados, ambientes virtuais nem resultados de build/treinamento.
+# .gitignore não controla este recorte: exclusões são explícitas abaixo.
+
+exclude:
+  - zip/**
+  - logs/**
+  - .git/**
+  - .agent/**
+  - .sprint/**
+  - .registry/**
+  - .scrap-sync/**
+  - .utest/**
+  - archive/**
+  - chats/**
+  - "**/archive/**"
+  - "**/manifests/**"
+  - "**/.utest/**"
+  - "**/node_modules/**"
+  - "**/build/**"
+  - "**/runs/**"
+  - "**/models/**"
+  - "**/data/**"
+  - "**/checkpoints/**"
+  - "**/.venv/**"
+  - "**/__pycache__/**"
+  - "*.o"
+  - "*.bin"
+  - "*.asmbin"
+  - "*.gguf"
+  - "*.safetensors"
+  - "*.ckpt"
+  - "*.iso"
+  - "*.r1m"
+  - "*.sqlite*"
+  - "*.log"
+
+include:
+  - ".gitignore"
+  - "Makefile"
+  - "*.asm"
+  - "*.inc"
+  - "*.c"
+  - "*.h"
+  - "*.ld"
+  - "*.py"
+  - "*.sh"
+  - "*.md"
+  - "*.json"
+  - "*.jsonl"
+  - "*.yaml"
+  - "*.toml"
+  - "assets/**"
+  - ".federation/contracts/**"
