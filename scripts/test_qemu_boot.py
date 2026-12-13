@@ -5,8 +5,14 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
   banner   : boot, wait for the first `asm-llm> ` prompt, check the banner.
   gen      : boot with a batch prompt (prompt=... shutdown=1), check the banner,
              the generated text and the prefill/decode stats lines.
+  hist     : check Up/Down line history and escape sequences over serial.
   single   : check that the one-session help omits session commands.
   sessions : check independent KV histories (requires CHAT_SESSIONS >= 2 build).
+  samp     : check the sampling, /system and /stats commands (no generation).
+  net      : NET=1 kernel (--kernel build/asm-llm-os-net.elf) on a virtio-net card with
+             QEMU user-mode networking: get a DHCP lease and check the /net output.
+  tlog     : TLOG=1 NET=1 kernel (--kernel build/asm-llm-os-tlog-net.elf): the same card, and
+             /tlog send, /tlog load against tools/tokhost.py running here; checks the stored blob.
 
 Boots either -kernel/-initrd (default) or a GRUB ISO (--iso). Uses KVM when
 available (--accel kvm, -cpu host), TCG (--accel tcg, -cpu max; very slow),
@@ -45,16 +51,20 @@ def build_cmd(a):
         cpu, accel = "max", ["-accel", "whpx,kernel-irqchip=off"]
     else:
         cpu, accel = "max", ["-accel", "tcg,thread=multi"]
-    cmd = ["qemu-system-x86_64", *accel, "-cpu", cpu, "-m", a.ram, "-smp", str(a.smp)]
+    cmd = ["qemu-system-x86_64", *accel, "-cpu", a.cpu or cpu, "-m", a.ram, "-smp", str(a.smp)]
     if a.iso:
         cmd += ["-cdrom", a.iso, "-boot", "d"]
     else:
         cmd += ["-kernel", a.kernel, "-initrd", a.model]
         if a.mode == "gen":
-            cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1']
-        elif a.mode in ("single", "sessions"):
+            raw = " raw=1" if a.raw else ""
+            cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1{raw}']
+        elif a.mode in ("single", "sessions", "hist"):
             cmd += ["-append", f"max_tokens={a.max_tokens} print_tokens=1"]
-    if a.mode in ("single", "sessions"):
+        elif a.mode in ("net", "tlog"):
+            cmd += ["-append", f"max_tokens={a.max_tokens}",
+                    "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]
+    if a.mode in ("single", "sessions", "hist", "net", "tlog"):
         cmd += [
             "-display", "none", "-no-reboot", "-monitor", "none", "-serial", "stdio",
             "-device", "isa-debug-exit,iobase=0x501,iosize=0x02",
@@ -188,7 +198,10 @@ def run_repl(cmd, timeout, lines):
         outputs = []
         for line in lines:
             start = reader.size()
-            send(line.encode() + b"\n")
+            # A (text, terminator) pair sends the line with a chosen terminator,
+            # e.g. a bare CR; a plain string ends in LF.
+            text, term = line if isinstance(line, tuple) else (line, "\n")
+            send(text.encode() + term.encode())
             wait_for(b"asm-llm> ", start, time.time() + timeout)
             outputs.append(reader.data(start))
         send(b"/quit\n")
@@ -205,11 +218,159 @@ def run_repl(cmd, timeout, lines):
                 p.wait()
 
 
+NET_CHECKS = [
+    # (what the user types, text that must be in the reply, label)
+    ("/net ip=dhcp", b"ip DHCP (no lease yet)", "/net ip=dhcp selects DHCP"),
+    ("/net start", b"Address: 10.0.2.15  gw 10.0.2.2  (DHCP, lease ", "/net start obtains the lease from QEMU's DHCP server"),
+    ("/net", b"Network started: ip 10.0.2.15  gw 10.0.2.2  (DHCP", "/net reports the address and gateway"),
+    ("/net", b"Card: virtio-net (PCI), link up", "/net reports the card and link"),
+    ("/net stop", b"Network stopped.", "/net stop takes the stack down"),
+]
+
+
+def run_net_test(cmd, timeout):
+    """Boot the NET=1 kernel, get a DHCP lease from QEMU's user-mode network and read it back."""
+    t0 = time.time()
+    buf, outs, rc = run_repl(cmd, timeout, [c[0] for c in NET_CHECKS])
+    for (line, want, label), out in zip(NET_CHECKS, outs):
+        if want not in out:
+            raise AssertionError(f"{label}: {want!r} not in the reply to {line!r}: {out!r}")
+        print(f"[test] PASS: {label}")
+    return buf, time.time() - t0, rc
+
+
+def run_tlog_test(cmd, timeout):
+    """/tlog send and /tlog load against the real tools/tokhost.py, through QEMU's 10.0.2.2.
+
+    One chat turn gives the log its tokens. The ids that /tlog dump prints must be the ids tokhost
+    stored (a TLG1 header, then u32 ids), and /tlog load must append them again."""
+    import socket
+    import struct
+    import tempfile
+    tokhost = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "tokhost.py")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    t0 = time.time()
+    with tempfile.TemporaryDirectory() as store:
+        host = subprocess.Popen([sys.executable, tokhost, "--dir", store, "--port", str(port)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            if b"tokhost: udp/127.0.0.1" not in host.stdout.readline():
+                raise AssertionError("tokhost did not start")
+            lines = ["hello", "/tlog dump", "/net ip=dhcp", "/net start", f"/tlog host=10.0.2.2 port={port}",
+                     "/tlog send", "/tlog load", "/tlog dump"]
+            buf, outs, rc = run_repl(cmd, timeout, lines)
+            ids = lambda out: [int(x) for x in re.findall(rb"\d+", re.search(rb"\d+(?:,\d+)+", out).group(0))]
+            before, after = ids(outs[1]), ids(outs[7])
+            if b"Address: 10.0.2.15" not in outs[3]:
+                raise AssertionError(f"/net start did not get the lease: {outs[3]!r}")
+            m = re.search(rb"Sending (\d+) tokens to 10\.0\.2\.2:%d \.\.\. done\." % port, outs[5])
+            if not m or int(m.group(1)) != len(before):
+                raise AssertionError(f"/tlog send: {outs[5]!r} (the log holds {len(before)} tokens)")
+            print(f"[test] PASS: /tlog send sent all {len(before)} tokens")
+            blobs = [f for f in os.listdir(store) if f.endswith(".tok")]
+            if len(blobs) != 1:
+                raise AssertionError(f"tokhost holds {blobs!r}, expected one blob")
+            blob = open(os.path.join(store, blobs[0]), "rb").read()
+            n = len(before)
+            if len(blob) != 16 + 4 * n or blob[:4] != b"TLG1" or list(struct.unpack(f"<{n}I", blob[16:])) != before:
+                raise AssertionError(f"the blob on the host is not the log: {len(blob)} bytes, header {blob[:4]!r}")
+            print("[test] PASS: the blob tokhost stored is the log (TLG1 header, the same ids)")
+            if b"done" not in outs[6] or after != before + before:
+                raise AssertionError(f"/tlog load: {outs[6]!r}; the log now holds {len(after)} tokens, expected {2 * n}")
+            print("[test] PASS: /tlog load appended the ids it fetched")
+        finally:
+            host.kill()
+            host.wait()
+            host.stdout.close()
+    return buf, time.time() - t0, rc
+
+
 def gen_tokens(output, label):
     m = GEN_TOKENS_RE.search(output)
     if m is None:
         raise AssertionError(f"{label}: no GEN_TOKENS line in {output!r}")
     return m.group(1).decode()
+
+
+UP, DOWN = "\x1b[A", "\x1b[B"
+CYR = "\u0416\u0436" * 4          # eight two-byte letters: 16 bytes, 8 cells
+BS_SEQ = b"\x08 \x08"             # what the console echoes to erase one cell
+TOKENS_RE = re.compile(rb"Prompt tokens: (\d+)")
+
+
+def run_hist_test(cmd, timeout):
+    """Up/Down history over serial (ANSI arrows), without generating.
+
+    Every line is a /tokens command, so each output carries a token count that
+    says which text actually ran.
+    """
+    t0 = time.time()
+    lines = [
+        "/tokens x, y, z",                   # 0: history = ["x, y, z"]
+        "/tokens a",                         # 1: reference count for "a"
+        "/tokens x, y, z",                   # 2: reference count for "x, y, z"
+        "/tokens a" + UP + DOWN,             # 3: Down past the newest entry restores the draft
+        UP,                                  # 4: newest entry ("/tokens a" from 3)
+        UP + UP,                             # 5: one older ("/tokens x, y, z")
+        UP + UP + DOWN,                      # 6: "a", then "x, y, z" (from 5) again
+        "/tokens a\x1b[1;5C",                # 7: CSI with parameters is consumed whole
+        "/tok\x1bens a",                     # 8: ESC + a plain byte: the byte is typed
+        "\x1bOA",                            # 9: SS3 Up (application cursor mode)
+        "/tokens " + CYR,                    # 10: reference count for the multi-byte line
+        UP + DOWN + "/tokens a",             # 11: erasing a recalled multi-byte line
+        "/tokens " + CYR + UP,               # 12: recall over a typed multi-byte line
+        ("/tokens x, y, z", "\r"),           # 13: submitted with a bare CR
+        (UP, "\n"),                          # 14: Up, then an LF-only Enter submits it
+        ("/tokens a", "\r"),                 # 15: bare CR again
+        (UP + "\x1bOB" + UP, "\n"),         # 16: same through ESC O A/B, then LF
+    ]
+    buf, outs, rc = run_repl(cmd, timeout, lines)
+
+    def count(i):
+        m = TOKENS_RE.search(outs[i])
+        if not m:
+            raise AssertionError(f"line {i} {lines[i]!r} did not run /tokens: {outs[i]!r}")
+        return int(m.group(1))
+
+    n_a, n_long = count(1), count(2)
+    n_cyr = count(10)
+    if n_cyr in (n_a, n_long):
+        raise AssertionError(f"the multi-byte line gives the same count ({n_cyr}) as another; the test cannot tell them apart")
+    if n_a == n_long:
+        raise AssertionError(f"'a' and 'x, y, z' give the same count ({n_a}); the test cannot tell them apart")
+    checks = [
+        (3, n_a, "Up then Down restores the line being typed (not stale bytes after it)"),
+        (4, n_a, "Up recalls the newest line"),
+        (5, n_long, "Up twice recalls the line before it"),
+        (6, n_long, "Down moves back to the newer line"),
+        (7, n_a, "an escape sequence with parameters adds nothing to the line"),
+        (8, n_a, "a byte after a lone ESC is typed, not swallowed"),
+        (9, n_a, "ESC O A is Up too"),
+        (11, n_a, "Up then Down over a multi-byte line, then typing, runs the typed line"),
+        (12, n_a, "Up over a typed multi-byte line recalls the newest line"),
+        (14, n_long, "Up after a bare-CR submit, then an LF Enter, runs the recalled line"),
+        (16, n_a, "ESC [ A / ESC O B after a bare-CR submit, then an LF Enter, runs the recalled line"),
+    ]
+    for i, want, desc in checks:
+        got = count(i)
+        if got != want:
+            raise AssertionError(f"{desc}: {lines[i]!r} gave {got} tokens, expected {want}; output {outs[i]!r}")
+        print(f"[test] PASS: {desc}")
+    # Recall erases one cell per displayed character, not one per UTF-8 byte:
+    # 8 cells of "/tokens " + 8 Cyrillic letters (24 bytes) is 16 erases, not 24.
+    for i, want in ((11, 16), (12, 16)):
+        got = outs[i].count(BS_SEQ)
+        if got != want:
+            raise AssertionError(f"line {i}: {got} cell erases for a multi-byte line, expected {want} "
+                                 f"(one per displayed character, not per byte): {outs[i]!r}")
+    print("[test] PASS: recall erases one cell per displayed character, not per UTF-8 byte")
+    if b"/tokens a," in outs[3]:
+        raise AssertionError(f"stale byte after the draft: {outs[3]!r}")
+    if b"1;5" in outs[7] or b"5C" in outs[7]:
+        raise AssertionError(f"escape parameters leaked into the line: {outs[7]!r}")
+    return buf, time.time() - t0, rc
 
 
 def run_session_test(cmd, timeout, single=False):
@@ -267,20 +428,61 @@ def run_session_test(cmd, timeout, single=False):
     return ref_buf + buf, time.time() - t0, rc
 
 
+SAMP_STEPS = [
+    ("/help", [b"/temp", b"/greedy", b"/top_p", b"/top_k", b"/seed", b"/max",
+               b"/system", b"/stats", b"/ctx"], "help lists the sampling commands"),
+    ("/temp", [b"[samp] temp=0.00 (greedy)"], "/temp with no argument shows the greedy default"),
+    ("/temp 0.80", [b"[samp] temp=0.80"], "/temp 0.80 is acknowledged"),
+    ("/temp 99", [b"[samp] temp=2.00"], "/temp is capped at 2"),
+    ("/temp 0.0000001", [b"temp=0.00 (greedy)"], "/temp below 0.01 means greedy"),
+    ("/temp 1" + "0" * 40, [b"[samp] temp=2.00"], "/temp that overflows f32 is capped at 2"),
+    ("/temp -1", [b"temp=0.00 (greedy)"], "/temp -1 means greedy"),
+    ("/top_p 5", [b"top_p=1.00"], "/top_p is capped at 1"),
+    ("/top_p 0", [b"top_p=0.01"], "/top_p is at least 0.01"),
+    ("/temp 0.80", [b"[samp] temp=0.80"], "/temp 0.80 is acknowledged again"),
+    ("/greedy", [b"temp=0.00 (greedy)"], "/greedy turns temperature off"),
+    ("/top_p 0.90", [b"top_p=0.90"], "/top_p 0.90 is acknowledged"),
+    ("/top_k 40", [b"top_k=40"], "/top_k 40 is acknowledged"),
+    ("/seed 7", [b"seed=7"], "/seed 7 is acknowledged"),
+    ("/max 32", [b"max=32"], "/max 32 is acknowledged"),
+    ("/system You are concise.", [b"[system] set"], "/system sets a prompt"),
+    ("/system", [b"[system] You are concise."], "/system with no argument prints it"),
+    ("/ctx", [b"[ctx] 0/", b" tokens"], "/ctx shows context usage"),
+    ("/stats", [b"[ctx] ", b"[samp] ", b"[system] ", b"[stats] no replies yet"], "/stats prints a status block"),
+    ("/clear", [b"history cleared"], "/clear still resets the conversation at once"),
+    ("/system clear", [b"[system] cleared"], "/system clear wipes the prompt"),
+]
+
+
+def run_samp_test(cmd, timeout):
+    t0 = time.time()
+    buf, outputs, rc = run_repl(cmd, timeout, [line for line, _, _ in SAMP_STEPS])
+    for (line, needles, desc), out in zip(SAMP_STEPS, outputs):
+        missing = [n for n in needles if n not in out]
+        if missing:
+            raise AssertionError(f"{desc}: missing {missing!r} after {line!r} in {out!r}")
+        print(f"[test] PASS: {desc}")
+    return buf, time.time() - t0, rc
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["banner", "gen", "single", "sessions"])
+    ap.add_argument("mode", choices=["banner", "gen", "single", "sessions", "samp", "hist", "net", "tlog"])
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
     ap.add_argument("--accel", choices=["kvm", "tcg", "whpx"], default="kvm")
+    ap.add_argument("--cpu", help="QEMU CPU model (default: host for KVM, max otherwise)")
     ap.add_argument("--ram", default="2G")
     ap.add_argument("--smp", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=0, help="seconds (default: 120 kvm/whpx / 3600 tcg)")
     ap.add_argument("--prompt", default="Hello")
+    ap.add_argument("--raw", action="store_true", help="run the gen prompt without a chat template")
     ap.add_argument("--max-tokens", type=int, default=8)
     ap.add_argument("--expect-model", help="e.g. Qwen3-0.6B (exact banner model name)")
-    ap.add_argument("--expect-quant", help="e.g. Q8_0 or Q4_0 (exact banner weight type)")
+    ap.add_argument("--expect-quant", help="e.g. Q8_0 or Q4_0-all (exact banner weight type)")
+    ap.add_argument("--expect-isa", choices=["AVX2", "AVX1", "SSE2"], default="AVX2",
+                    help="instruction set shown on the CPU banner")
     ap.add_argument("--expect-text", help="substring the generated reply must contain")
     ap.add_argument("--sane-reply", action="store_true",
                     help="reply must contain >= 2 words and no control / U+FFFD chars (for lossy quants)")
@@ -305,15 +507,37 @@ def main():
 
     cmd = build_cmd(a)
     print("CMD:", " ".join(cmd), flush=True)
+    if a.mode in ("samp", "net", "tlog"):
+        buf, elapsed, rc = {"samp": run_samp_test, "net": run_net_test, "tlog": run_tlog_test}[a.mode](cmd, timeout)
+        if a.log:
+            with open(a.log, "wb") as f:
+                f.write(buf)
+        print(f"[test] elapsed={elapsed:.1f}s qemu_exit={rc}")
+        print("[test] RESULT: OK")
+        return 0
     if a.mode in ("single", "sessions"):
         buf, elapsed, rc = run_session_test(cmd, timeout, single=a.mode == "single")
         if a.log:
             with open(a.log, "wb") as f:
                 f.write(buf)
+        cpu = CPU_RE.search(buf)
+        isa = "AVX2+FMA" if a.expect_isa == "AVX2" else a.expect_isa
+        if not cpu or f"({isa},".encode() not in cpu.group(1):
+            print(f"[test] FAIL: CPU line does not report {a.expect_isa}")
+            return 1
         if a.mode == "single":
             print("[test] PASS: one-session build omits session commands; /new clears")
         else:
             print("[test] PASS: session 1 output after /new + /use 1 matches a no-switch reference; /more is per-session")
+        print(f"[test] elapsed={elapsed:.1f}s qemu_exit={rc}")
+        print("[test] RESULT: OK")
+        return 0
+
+    if a.mode == "hist":
+        buf, elapsed, rc = run_hist_test(cmd, timeout)
+        if a.log:
+            with open(a.log, "wb") as f:
+                f.write(buf)
         print(f"[test] elapsed={elapsed:.1f}s qemu_exit={rc}")
         print("[test] RESULT: OK")
         return 0
@@ -347,7 +571,8 @@ def main():
     check(c is not None, "banner has a CPU line")
     if c:
         print(f"[test] cpu: {c.group(1).decode(errors='replace').strip()}")
-        check(b"AVX2" in c.group(1), "CPU line reports AVX2")
+        isa = "AVX2+FMA" if a.expect_isa == "AVX2" else a.expect_isa
+        check(f"({isa},".encode() in c.group(1), f"CPU line reports {a.expect_isa}")
     s = SMP_RE.search(buf)
     check(s is not None and s.group(1) == s.group(2) and int(s.group(1)) == a.smp,
           f"all {a.smp} cores online")

@@ -64,10 +64,14 @@ make iso MODEL=/path/to/Qwen3.5-35B-A3B-Q4_K_M.gguf TARGET=nvidia-ga10x OUT=llm-
 In-OS commands inside the `llm.asm` TUI (works simultaneously via PS/2 keyboard / noVNC and COM1 serial):  
 `/clear` (reset KV + DeltaNet) · `/think` (toggle thinking mode) · `/stats` · `/net` (NIC/IP/packet stats) · `/help` · `/shell` · `/reboot` · `/shutdown`
 
-When booted with an Intel `e1000`/`e1000e` NIC (`8086:100E`, `10D3`, `100F`, `1004`), `llm.asm` automatically runs DHCPv4 (falling back to static `192.168.1.250/24`) and exposes port `8080` directly from Ring 0:
-- `GET /` — embedded dark-mode Web Chat UI with live `/health` RTX 3090 telemetry and SSE token streaming
-- `GET /health` — live GPU temperature, P-state, VRAM, context, tok/s, and NIC packet counters
-- `GET /v1/models` & `POST /v1/chat/completions` (`stream: true` SSE and `stream: false` JSON, full CORS)
+With a supported NIC, `llm.asm` runs DHCPv4 (falling back to `192.168.1.250/24`) and exposes port `8080` directly from Ring 0. Intel `e1000`/`e1000e` (`8086:100E`, `10D3`, `100F`, `1004`) are supported. The Realtek PCIe driver targets only `10EC:8168` with MAC XID `0x541` (RTL8168H/RTL8111H); other revisions and USB RTL8156 are not supported by it.
+- `GET /` — embedded Web Chat UI
+- `GET /health` — liveness check
+- `GET /v1/models` and `POST /v1/chat/completions` (JSON or SSE) — protected by the boot bearer token
+
+The listener uses plaintext HTTP. See the [LAN console and API](baremetal/README.md#lan-console-and-api) for authentication and CORS settings.
+
+The Realtek driver reuses platform PHY tuning; it does not load `rtl8168h-2.fw`. Cold-boot link and DHCP on RTL8168H need validation on the target hardware. `make -C baremetal test-net` checks the driver and NIC HAL on Linux/x86-64 using RAM-backed registers and rings, not a real PHY.
 
 ### Option 2: Build & Run Static Linux Binaries (Zero `libc`, Zero `libcuda.so`)
 
@@ -101,6 +105,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ├── targets/                    # Plug-and-play hardware target manifests
 │   ├── nvidia-ga10x.mk         # Production: NVIDIA Ampere SM86 (RTX 3060–3090 Ti, A40, A4000–A6000)
 │   ├── nvidia-ad10x.mk         # Contributor scaffold: NVIDIA Ada Lovelace SM89 (RTX 4070–4090, L40S)
+│   ├── nvidia-gk210.mk         # In progress: NVIDIA Kepler SM37 (Tesla K80); kernel pack only (kernels/sm37/)
 │   └── template.mk             # Blank manifest template for Blackwell / AMD RDNA3 / Intel Arc
 ├── baremetal/                  # Zero-Linux UEFI Bootable Inference OS (llm.asm)
 │   ├── hal/
@@ -109,6 +114,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 │   ├── drivers/
 │   │   ├── nvidia_ga10x/       # Ampere GA10x driver (PCI SKU table, FWSEC, R610 GSP, GMMU v2, C7C0/C7B5)
 │   │   ├── net_e1000/          # Intel e1000/e1000e bare-metal polling NIC driver (64-bit DMA rings)
+│   │   ├── net_rtl8168h/       # Realtek RTL8168H/RTL8111H polling NIC driver
 │   │   └── template/           # Ready-to-fill contributor skeleton for new GPU families
 │   ├── net/                    # Pure NASM TCP/IPv4 + OpenAI HTTP/1.1 SSE + Embedded Web Chat stack
 │   │   ├── eth_arp.inc         # Ethernet II, ARP responder/cache, calibrated RDTSC clock & poller
@@ -143,7 +149,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | Target (`TARGET=`) | GPU Family | ISA | Bare-Metal OS | Linux Static | Status |
 |---|---|---|---|---|---|
 | `nvidia-ga10x` | **RTX 3090 / 3090 Ti / 3080 Ti / 3080 / 3070 Ti / 3070 / 3060 Ti / 3060 / A40 / A4000–A6000** | `sm86` | Verified (RTX 3090) | Verified (RTX 3090) | **Production** |
-| `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Scaffold ready | Encoding base ready | **Help Wanted (PR #1!)** |
+| `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Verified (RTX 4090) | SM86 pack (binary-compatible) | **Bare-metal verified on RTX 4090; other SKUs help wanted** |
+| `nvidia-gk210` | **Tesla K80** | `sm37` | — | — (kernel pack and host programs build; no driver path yet) | **In progress** ([`kernels/sm37/`](kernels/sm37/README.md)) |
 | `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | Verified (RTX 5090, `asm-llm-gpu`) | **Bare-metal Help Wanted** |
 | `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `rdna3` | — | — | **Help Wanted** |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |

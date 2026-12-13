@@ -30,6 +30,36 @@ net_calibrate_tsc:
     push rdx
     push r8
     push r9
+%ifdef NET_TSC_STALL
+    ; No port I/O (BM-B images, tests/bmb_audit.py): TSC over a 20 ms
+    ; firmware Stall instead of the PM timer.
+    push rdi
+    push rsi
+    push r10
+    push r11
+    rdtsc
+    shl rdx,32
+    or rax,rdx
+    mov rbx,rax
+    mov [net_tsc_base],rax
+    mov edi,20000
+    boot_call BS_STALL
+    rdtsc
+    shl rdx,32
+    or rax,rdx
+    sub rax,rbx
+    xor edx,edx
+    mov ecx,20
+    div rcx
+    pop r11
+    pop r10
+    pop rsi
+    pop rdi
+    cmp rax,100000
+    jb .fallback
+    mov [net_tsc_per_ms],rax
+    jmp .done
+%else
     mov dx,[timer_port]
     test dx,dx
     jz .fallback
@@ -67,6 +97,7 @@ net_calibrate_tsc:
     jb .fallback
     mov [net_tsc_per_ms],rax
     jmp .done
+%endif
 .fallback:
     rdtsc
     shl rdx,32
@@ -665,10 +696,6 @@ net_print_status:
 .is_up:
     say k_net_st0
     mov rdi,[net_name_ptr]
-    test rdi,rdi
-    jnz .nm
-    lea rdi,[k_nic_82540em]
-.nm:
     call puts
     say k_net_st_mac
     lea rdi,[net_fmt_buf]
@@ -744,6 +771,8 @@ net_stack_init:
     mov word [net_ip_id],1
     mov qword [net_pm_ticks],0
     mov qword [http_req_count],0
+    mov qword [net_rx_pkts],0
+    mov qword [net_tx_pkts],0
 
     ; Calibrate pure-RDTSC ms clock (zero VMEXITs in polling loops!)
     call net_calibrate_tsc

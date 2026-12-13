@@ -280,10 +280,10 @@ k_rmsnorm_q8_1:
     S_IMAD_WIDE_U32_I   R8,  R21, (256 * %2),             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R12, R21, (64  * %2),             R12, CTRL_ALU(1)
 %if %2 == 1
-    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, %1, 0, CTRL_YLD(13)
 %else
-    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LT, P1, %1, R22, CTRL_YLD(13)
 %endif
 %endmacro
@@ -560,7 +560,7 @@ k_matvec_swiglu_q4_k_q8_1:
     S_IMAD_WIDE_U32_I   R22, R21, Q4K_BLOCK_BYTES, R22, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R21, 256,             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R12, R21, 64,              R12, CTRL_ALU(1)
-    S_IADD3_I           R3,  R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3,  R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
 
 .q4sw8_lp:
@@ -584,7 +584,7 @@ k_matvec_swiglu_q4_k_q8_1:
     S_IMAD_WIDE_U32_I   R22, R21, Q4K_BLOCK_BYTES, R22, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R21, 256,             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R12, R21, 64,              R12, CTRL_ALU(1)
-    S_IADD3_I           R3,  R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3,  R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
     S_BRA               .q4sw8_lp, PRED_PT, CTRL_ALU(5)
 
@@ -629,30 +629,38 @@ k_matvec_swiglu_q4_k_q8_1:
 ;   Scratch: R38..R43; Persistent: R0..R15, R22:R23 (xds_ptr), R28=1, R29=acc, R44..45
 ; ============================================================================
 %macro EMIT_Q6K_DP4A_LD_A 1
-    S_LDG_E_U16         R16, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
-    S_LDG_E_U16         R17, R10, 2,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
-    S_LDG_E_U16         R18, R12, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
-    S_LDG_E_U16         R19, R12, 2,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
-    S_LDG_E_S8          R20, R14, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
-    S_LDG_E_S8          R21, R14, 4,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
-    S_LDG_E_U16         R24, R6,  208, CTRL_WR_RD_WAIT(1, 0, 0, 2), %1
+    Q6K_LDG_W_U16       R16, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
+    Q6K_LDG_W_U16       R17, R10, 2,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
+    Q6K_LDG_W_U16       R18, R12, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
+    Q6K_LDG_W_U16       R19, R12, 2,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
+    Q6K_LDG_W_S8        R20, R14, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
+    Q6K_LDG_W_S8        R21, R14, 4,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %1
+    Q6K_LDG_W_U16       R24, R6,  208, CTRL_WR_RD_WAIT(1, 0, 0, 2), %1
 %endmacro
 
+; Load hooks: a kernel may point these at other load forms around its
+; EMIT_Q6K_DP4A_LOOP (qwen35-moe SM120 does, for L2 cache policies).
+%ifndef Q6K_LDG_W_U16
+%define Q6K_LDG_W_U16 S_LDG_E_U16
+%define Q6K_LDG_W_S8 S_LDG_E_S8
+%define Q6K_LDG_X S_LDG_E
+%endif
+
 %macro EMIT_Q6K_DP4A_LD_B 1
-    S_LDG_E_U16         R30, R10, 0,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
-    S_LDG_E_U16         R31, R10, 2,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
-    S_LDG_E_U16         R32, R12, 0,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
-    S_LDG_E_U16         R33, R12, 2,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
-    S_LDG_E_S8          R34, R14, 0,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
-    S_LDG_E_S8          R35, R14, 4,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
-    S_LDG_E_U16         R36, R6,  208, CTRL_WR_RD_WAIT(2, 0, 0, 2), %1
+    Q6K_LDG_W_U16       R30, R10, 0,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
+    Q6K_LDG_W_U16       R31, R10, 2,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
+    Q6K_LDG_W_U16       R32, R12, 0,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
+    Q6K_LDG_W_U16       R33, R12, 2,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
+    Q6K_LDG_W_S8        R34, R14, 0,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
+    Q6K_LDG_W_S8        R35, R14, 4,   CTRL_WR_RD_WAIT(2, 0, 0, 1), %1
+    Q6K_LDG_W_U16       R36, R6,  208, CTRL_WR_RD_WAIT(2, 0, 0, 2), %1
 %endmacro
 
 %macro EMIT_Q6K_DP4A_LD_X 0
-    S_LDG_E             R25, R8,  0,  CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E             R26, R8,  64, CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E             R27, R22, 0,  CTRL_WR_RD_WAIT(4, 0, 0, 1)
-    S_LDG_E             R37, R22, 16, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    Q6K_LDG_X           R25, R8,  0,  CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    Q6K_LDG_X           R26, R8,  64, CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    Q6K_LDG_X           R27, R22, 0,  CTRL_WR_RD_WAIT(4, 0, 0, 1)
+    Q6K_LDG_X           R37, R22, 16, CTRL_WR_RD_WAIT(4, 0, 0, 2)
 %endmacro
 
 %macro EMIT_Q6K_DP4A_ADVANCE 2
@@ -663,10 +671,10 @@ k_matvec_swiglu_q4_k_q8_1:
     S_IMAD_WIDE_U32_I   R8,  R28, (256 * %2),             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R22, R28, (64  * %2),             R22, CTRL_ALU(1)
 %if %2 == 1
-    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, %1, 0, CTRL_YLD(13)
 %else
-    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LT, P1, %1, R45, CTRL_YLD(13)
 %endif
 %endmacro
@@ -805,7 +813,7 @@ k_matvec_q6_k_q8_1:
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
-    S_MOV_C0            R6,  0x160, CTRL_ALU(1)
+    S_MOV_C0            R6,  0x160, CTRL_WAIT(WB120(1), 1) ; SM120: LD_B rd bar 0 on R6/R14 (3.8)
     S_MOV_C0            R7,  0x164, CTRL_ALU(1)
     S_MOV_C0            R14, 0x184, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6, R1, 4, R6, CTRL_ALU(6)

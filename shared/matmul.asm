@@ -35,14 +35,17 @@
 ;   Code c in [0, 15] decodes to w = (c - 8) * d (symmetric, like llama.cpp
 ;   Q4_0). K must be a multiple of 64.
 ;   Q4_K (asm layout, wtype 2): same packed codes, unsigned q in [0, 15] with
-;   256-weight super-blocks (fp16 d/dmin + 6-bit per-32 scales/mins), see
-;   matmul_q4k_range. Same row stride. K must be a multiple of 256. matmul_q8_0_range dispatches to
-;   matmul_q4_0_range while matmul_set_wq4(1) is in effect; the BSP sets it
-;   before waking workers, so every core sees the same weight type.
+;   256-weight super-blocks (fp16 d/dmin + 6-bit per-32 scales/mins). Same row
+;   stride, K must be a multiple of 256. Q4_K is only available with AVX2.
+;   matmul_q8_0_range dispatches by matmul_set_wq4, set before waking workers.
+;
+; Q1_0 weights (.asmbin v4, Phase 1 AVX2 FAST_Q8=1):
+;   Each 128-weight block is [FP16 d][16 sign bytes], in GGML order. Bit j
+;   (LSB first) selects +d if set or -d otherwise. No padding between blocks.
 ;
 ; Functions:
 ;   matmul_set_fp16   : (uint64 is_fp16)
-;   matmul_set_wq4    : (uint64 is_q4)            [FAST_Q8=1]
+;   matmul_set_wq4    : (uint64 wtype)            [FAST_Q8=1]
 ;   dequant_row_q4_0  : (const void *row_ptr, float *out, uint64 K) [FAST_Q8=1]
 ;   matmul_q4_0_range : same args as matmul_q8_0_range [FAST_Q8=1]
 ;   quantize_x_q8_0   : (const float *x, uint64 K)  [FAST_Q8=1]
@@ -87,13 +90,16 @@ global matmul_set_fp16
 %if FAST_Q8
 global quantize_x_q8_0
 global matmul_set_wq4
-%if !AVX1
 global dequant_row_q4_0
 global matmul_q4_0_range
 global q8_xq_ptr
 global q8_xs_ptr
+%if !AVX1
 global q8_xsum_ptr
 global matmul_q4k_range
+%endif
+%ifdef Q1_CPU
+global dequant_row_q1_0
 %endif
 global quantize_x_q8_0_to
 %ifndef QWEN35
@@ -157,11 +163,11 @@ matmul_set_fp16:
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
 ; void matmul_set_wq4(uint64 wtype)
-; rdi = 0 for Q8_0, 1 for Q4_0, 2 for Q4_K weights (applies to all following
-; matmul_q8_0_range calls on every core)
+; rdi = 0 for Q8_0, 1 for Q4_0, 2 for Q4_K (AVX2), 3 for Q1_0 (Q1_CPU).
+; Applies to the following matmul_q8_0_range calls on every core.
 ; ----------------------------------------------------------------------------
 matmul_set_wq4:
-    mov     [rel g_wq4], edi
+    mov     [rel g_wtype], edi
     ret
 %endif
 
@@ -603,6 +609,22 @@ align 16
 %endif
 %endmacro
 
+; Four blocks' integer lanes in registers 0..3 -> xmm0 = float([T0 T1 T2 T3]).
+%macro A5_T4 0
+%if AVX1
+    vphaddd xmm0, xmm0, xmm1
+    vphaddd xmm2, xmm2, xmm3
+    vphaddd xmm0, xmm0, xmm2
+%else
+    vphaddd ymm0, ymm0, ymm1
+    vphaddd ymm2, ymm2, ymm3
+    vphaddd ymm0, ymm0, ymm2
+    vextracti128 xmm1, ymm0, 1
+    vpaddd  xmm0, xmm0, xmm1
+%endif
+    vcvtdq2ps xmm0, xmm0
+%endmacro
+
 %if !AVX1
 ; ----------------------------------------------------------------------------
 ; Exact arithmetic (A5; docs/VERIFICATION.md "What exact means"): per row and
@@ -644,12 +666,7 @@ align 16
     A5_BLK  1, rbx + 32
     A5_BLK  2, rbx + 64
     A5_BLK  3, rbx + 96
-    vphaddd ymm0, ymm0, ymm1
-    vphaddd ymm2, ymm2, ymm3
-    vphaddd ymm0, ymm0, ymm2
-    vextracti128 xmm1, ymm0, 1
-    vpaddd  xmm0, xmm0, xmm1            ; [T0 T1 T2 T3]
-    vcvtdq2ps xmm0, xmm0
+    A5_T4
 %if %1
     vcvtph2ps xmm2, qword [r8 + r9*2]
 %else
@@ -710,9 +727,12 @@ align 16
 ;   - 100% bit-for-bit identical per row for ANY partitioning (1T..64T)
 ; ----------------------------------------------------------------------------
 matmul_q8_0_range:
-%if !AVX1
-    cmp     dword [rel g_wq4], 0
-    jne     matmul_q4_dispatch          ; Q4_0 / Q4_K weights (.asmbin v4)
+%if AVX1
+    cmp     dword [rel g_wtype], 1
+    je      matmul_q4_0_range
+%else
+    cmp     dword [rel g_wtype], 0
+    jne     matmul_weight_dispatch     ; Q4_0 / Q4_K / Q1_0 weights (.asmbin v4)
 %endif
     push    rbx
     push    rbp
@@ -795,13 +815,133 @@ align 16
     pop     rbx
     ret
 
-%if !AVX1
+; Decode low and high nibbles to signed bytes in the same order as Q8 activations.
+; %1/%2 = output vectors, %3 = packed memory, %4 = mask 15, %5 = bias 8.
+%macro Q4_UNPACK 5
+    vmovdqu %1, %3
+    vpsrlw  %2, %1, 4
+    vpand   %1, %1, %4
+    vpand   %2, %2, %4
+    vpsubb  %1, %1, %5
+    vpsubb  %2, %2, %5
+%endmacro
+
+%ifdef Q1_CPU
+; void dequant_row_q1_0(const void *row, float *out, uint64 K)
+; Used for embedding lookup. K is a positive multiple of 128.
+dequant_row_q1_0:
+.block:
+    movzx   eax, word [rdi]
+    vmovd   xmm0, eax
+    vcvtph2ps xmm0, xmm0
+    vmovd   r9d, xmm0                  ; +d (FP32 bits)
+    mov     r10d, r9d
+    xor     r10d, 0x80000000           ; -d
+    lea     r8, [rdi + 2]
+    add     rdi, Q1_BLOCK_BYTES
+.byte:
+    movzx   eax, byte [r8]
+    inc     r8
+    mov     ecx, 8
+.bit:
+    shr     eax, 1
+    mov     r11d, r10d
+    cmovc   r11d, r9d
+    mov     [rsi], r11d
+    add     rsi, 4
+    dec     ecx
+    jnz     .bit
+    cmp     r8, rdi
+    jb      .byte
+    sub     rdx, Q1_BLOCK_WEIGHTS
+    jnz     .block
+    ret
+
+; Four packed bytes -> one block of exact integer partial sums. Expand each
+; sign byte to eight lanes and apply the weight signs to the Q8 activations.
+%macro Q1_DOT_32 3                    ; packed offset, activation offset, result YMM
+    vpbroadcastd ymm4, [rax + 2 + %1]
+    vpshufb ymm4, ymm4, ymm13
+    vpand   ymm4, ymm4, ymm14
+    vpcmpeqb ymm4, ymm4, ymm12          ; 0 for a set bit, -1 otherwise
+    vpor    ymm4, ymm4, ymm11          ; +1 or -1
+    vmovdqa ymm5, [r10 + %2]
+    vpsignb ymm4, ymm5, ymm4
+    vpmaddubsw ymm4, ymm11, ymm4        ; abs <= 254 per pair, no saturation
+    vpmaddwd %3, ymm4, ymm15
+%endmacro
+
+; Same range ABI and arithmetic order as ROWDOT_A5, with one FP16 weight
+; scale shared by the four blocks and no tail (K is a multiple of 128).
+matmul_q1_0_range:
+    mov     rsi, r9
+    sub     rsi, r8                    ; rows left = r1 - r0
+    jle     .done
+    lea     rdx, [rdx + r8*4]
+    mov     r9, rcx
+    Q1_ROW_BYTES r9
+    imul    r8, r9
+    add     rdi, r8                    ; W + r0 * row bytes
+    vpbroadcastb ymm11, [rel q8_one8]
+    vpxor   ymm12, ymm12, ymm12
+    vmovdqa ymm13, [rel q1_byte_lanes]
+    vmovdqa ymm14, [rel q1_bit_lanes]
+    vpbroadcastw ymm15, [rel q8_one16]
+.row:
+    vxorps  xmm10, xmm10, xmm10        ; F0..F3, as in the Q8_0 kernel
+    mov     rax, rdi
+    add     rdi, r9                    ; end of this row / start of next row
+    lea     r10, [rel q8_xq]
+    lea     r11, [rel q8_xs]
+.block:
+    Q1_DOT_32  0,  0, ymm0
+    Q1_DOT_32  4, 32, ymm1
+    Q1_DOT_32  8, 64, ymm2
+    Q1_DOT_32 12, 96, ymm3
+    A5_T4
+    movzx   ecx, word [rax]
+    vmovd   xmm9, ecx
+    vcvtph2ps xmm9, xmm9
+    vshufps xmm9, xmm9, xmm9, 0
+    vmulps  xmm9, xmm9, [r11]
+    vfmadd231ps xmm10, xmm0, xmm9
+    add     rax, Q1_BLOCK_BYTES
+    add     r10, Q1_BLOCK_WEIGHTS
+    add     r11, 16                    ; four FP32 activation scales
+    cmp     rax, rdi
+    jb      .block
+
+    vhaddps xmm0, xmm10, xmm10
+    vhaddps xmm0, xmm0, xmm0
+    vaddss  xmm0, xmm0, xmm12           ; +0, matching ROWDOT_A5 without tail blocks
+    vmovss  [rdx], xmm0
+    add     rdx, 4
+    dec     rsi
+    jnz     .row
+.done:
+    ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; void dequant_row_q4_0(const void *row_ptr, float *out, uint64 K)
 ; rdi = row_ptr, rsi = out, rdx = K (multiple of 64). Q4_0 layout: see header.
 ; Used for the embedding lookup when the tied embedding is Q4_0.
 ; ----------------------------------------------------------------------------
+%if AVX1
+%macro Q4_DQ16 3                        ; codes, scale xmm, output address
+%assign i 0
+%rep 4
+    vpmovsxbd xmm6, %1
+    vcvtdq2ps xmm6, xmm6
+    vmulps    xmm6, xmm6, %2
+    vmovups   [%3 + i*16], xmm6
+%if i < 3
+    vpsrldq   %1, %1, 4
+%endif
+%assign i i+1
+%endrep
+%endmacro
+%else
 %macro Q4_DQ_BLOCK 4                    ; %1 = xmmN, %2 = ymmN (32 int8 codes),
                                         ; %3 = scale ymm, %4 = out byte offset reg
     vextracti128 xmm3, %2, 1
@@ -824,6 +964,7 @@ align 16
     vmovups   [rsi + %4 + 64], ymm8
     vmovups   [rsi + %4 + 96], ymm9
 %endmacro
+%endif
 
 dequant_row_q4_0:
     mov     r8, rdx
@@ -831,53 +972,79 @@ dequant_row_q4_0:
     add     r8, rdi                     ; scales_ptr = row_ptr + K/2
     mov     rcx, rdx
     shr     rcx, 6                      ; groups = K / 64
+%if AVX1
+    vmovdqa xmm15, [rel q4_mask0f]
+    vmovdqa xmm14, [rel q4_eight]
+%else
     vpbroadcastb ymm15, [rel q4_mask0f]
     vpbroadcastb ymm14, [rel q4_eight]
+%endif
     xor     eax, eax                    ; g = 0
 .lp:
     cmp     rax, rcx
     jae     .done
     mov     r9, rax
     shl     r9, 5                       ; g * 32 (packed offset)
-    vmovdqu ymm0, [rdi + r9]
-    vpsrlw  ymm1, ymm0, 4
-    vpand   ymm0, ymm0, ymm15
-    vpand   ymm1, ymm1, ymm15
-    vpsubb  ymm0, ymm0, ymm14           ; block 2g   codes - 8
-    vpsubb  ymm1, ymm1, ymm14           ; block 2g+1 codes - 8
+%if AVX1
+    Q4_UNPACK xmm0, xmm1, [rdi + r9], xmm15, xmm14
+    Q4_UNPACK xmm10, xmm11, [rdi + r9 + 16], xmm15, xmm14
+    vmovd   xmm4, dword [r8 + rax*4]    ; block 2g and 2g+1 fp16 scales
+    CVTPH2PS4 xmm4, xmm6
+    vshufps xmm5, xmm4, xmm4, 0x55
+    vshufps xmm4, xmm4, xmm4, 0
+%else
+    Q4_UNPACK ymm0, ymm1, [rdi + r9], ymm15, ymm14
     movzx   r10d, word [r8 + rax*4]
     vmovd   xmm4, r10d
-    vcvtph2ps xmm4, xmm4
+    CVTPH2PS4 xmm4, xmm6
     vbroadcastss ymm4, xmm4
     movzx   r10d, word [r8 + rax*4 + 2]
     vmovd   xmm5, r10d
-    vcvtph2ps xmm5, xmm5
+    CVTPH2PS4 xmm5, xmm6
     vbroadcastss ymm5, xmm5
+%endif
     mov     r10, rax
     shl     r10, 8                      ; g * 256 (out byte offset, 64 floats)
+%if AVX1
+    Q4_DQ16 xmm0, xmm4, rsi + r10
+    Q4_DQ16 xmm10, xmm4, rsi + r10 + 64
+    Q4_DQ16 xmm1, xmm5, rsi + r10 + 128
+    Q4_DQ16 xmm11, xmm5, rsi + r10 + 192
+%else
     Q4_DQ_BLOCK xmm0, ymm0, ymm4, r10
     add     r10, 128
     Q4_DQ_BLOCK xmm1, ymm1, ymm5, r10
+%endif
     inc     rax
     jmp     .lp
 .done:
     ret
 
-; Macro: one Q4_0 64-weight group (32 packed bytes = 2 blocks) x Q8_0 activations.
-;   %1 = packed byte offset expr (from rax), %2 = activation byte offset expr
-;   (from r11), %3/%4 = vpermilps selectors for the two block scales in ymm12,
-;   %5/%6 = accumulators.
-; Needs ymm13 = 8 (bytes), ymm14 = 0x0F (bytes), ymm15 = 1 (words).
-; Q4-A5: one 64-weight Q4_0 group
-; (32 packed bytes at rax + %1, activations at r11 + %2) -> 8 int32 lanes per
-; block in ymm%3 (weights +0..+31) and ymm%4 (+32..+63): x * (c - 8), exact.
+%if AVX1
+%macro Q4_DOT16 2                       ; signed codes in, int32 partial sums out
+    vmovdqa    xmm4, [r11 + %2]
+    vpabsb     xmm5, xmm4
+    vpsignb    %1, %1, xmm4
+    vpmaddubsw %1, xmm5, %1
+    vpmaddwd   %1, %1, xmm15
+%endmacro
+%endif
+
+; Q4-A5: one 64-weight Q4_0 group (packed at rax + %1, activations at r11 + %2).
+; Blocks +0..+31 and +32..+63 yield int32 partial sums in registers %3 and %4.
+; AVX1 adds the two halves of each block in XMM; AVX2 keeps all eight YMM lanes.
 %macro Q4A5_GROUP 4
-    vmovdqu    ymm6, [rax + %1]
-    vpsrlw     ymm7, ymm6, 4
-    vpand      ymm6, ymm6, ymm14        ; low nibbles : weights +0 .. +31
-    vpand      ymm7, ymm7, ymm14        ; high nibbles: weights +32 .. +63
-    vpsubb     ymm6, ymm6, ymm13        ; -> signed [-8, 7]
-    vpsubb     ymm7, ymm7, ymm13
+%if AVX1
+    Q4_UNPACK  xmm6, xmm7, [rax + %1], xmm14, xmm13
+    Q4_UNPACK  xmm8, xmm9, [rax + %1 + 16], xmm14, xmm13
+    Q4_DOT16   xmm6, %2
+    Q4_DOT16   xmm8, %2 + 16
+    Q4_DOT16   xmm7, %2 + 32
+    Q4_DOT16   xmm9, %2 + 48
+    vpaddd     xmm%3, xmm6, xmm8
+    vpaddd     xmm%4, xmm7, xmm9
+%else
+    Q4_UNPACK  ymm6, ymm7, [rax + %1], ymm14, ymm13
     vmovdqa    ymm4, [r11 + %2]
     vmovdqa    ymm5, [r11 + %2 + 32]
     vpabsb     ymm8, ymm4
@@ -888,24 +1055,38 @@ dequant_row_q4_0:
     vpmaddubsw ymm%4, ymm9, ymm7
     vpmaddwd   ymm%3, ymm%3, ymm15
     vpmaddwd   ymm%4, ymm%4, ymm15
+%endif
 %endmacro
 
-; Q4-A5 tail block: ymm%1's 8 lanes -> T, t += float(T) * fl(ws * xs) of
-; block r9 + %2 (fused). Clobbers xmm8, xmm9.
+; Q4-A5 tail block: sum the integer lanes, then scale and add to t.
+; AVX1 reads the two converted weight scales from xmm12.
 %macro Q4A5_T 2
+%if AVX1
+    vpshufd xmm9, xmm%1, 0x4E
+    vpaddd  xmm8, xmm%1, xmm9
+%else
     vextracti128 xmm8, ymm%1, 1
     vpaddd  xmm8, xmm8, xmm%1
     vpshufd xmm9, xmm8, 0x4E
     vpaddd  xmm8, xmm8, xmm9
+%endif
     vpshufd xmm9, xmm8, 0xB1
     vpaddd  xmm8, xmm8, xmm9
     vcvtdq2ps xmm8, xmm8
+%if AVX1
+    vshufps xmm9, xmm12, xmm12, (0x55 * %2)
+    vmulss  xmm9, xmm9, [rbp + r9*4 + 4*%2]
+    vmulss  xmm8, xmm8, xmm9
+    vaddss  xmm11, xmm11, xmm8
+%else
     vpbroadcastw xmm9, word [r8 + r9*2 + 2*%2]
     vcvtph2ps xmm9, xmm9
     vmulss  xmm9, xmm9, [rbp + r9*4 + 4*%2]
     vfmadd231ss xmm11, xmm8, xmm9
+%endif
 %endmacro
 
+%if !AVX1
 ; Q4-A5: one 64-weight Q4_K group (32 packed bytes at rax + r10 + %1,
 ; activations at r11 + rbx + %2), unsigned codes -> int32 lanes per block in
 ; ymm%3 and ymm%4: x * q, exact.
@@ -919,42 +1100,7 @@ dequant_row_q4_0:
     vpmaddwd   ymm%3, ymm%3, ymm15
     vpmaddwd   ymm%4, ymm%4, ymm15
 %endmacro
-
-; the four blocks' lanes in ymm0..ymm3 -> xmm0 = float([T0 T1 T2 T3])
-%macro A5_T4 0
-    vphaddd ymm0, ymm0, ymm1
-    vphaddd ymm2, ymm2, ymm3
-    vphaddd ymm0, ymm0, ymm2
-    vextracti128 xmm1, ymm0, 1
-    vpaddd  xmm0, xmm0, xmm1
-    vcvtdq2ps xmm0, xmm0
-%endmacro
-
-
-%macro Q4_GROUP 6
-    vmovdqu    ymm6,  [rax + %1]
-    vpsrlw     ymm7,  ymm6, 4
-    vpand      ymm6,  ymm6, ymm14       ; low nibbles : weights +0 .. +31
-    vpand      ymm7,  ymm7, ymm14       ; high nibbles: weights +32 .. +63
-    vpsubb     ymm6,  ymm6, ymm13       ; -> signed [-8, 7]
-    vpsubb     ymm7,  ymm7, ymm13
-    vmovdqa    ymm4,  [r11 + %2]
-    vmovdqa    ymm10, [r11 + %2 + 32]
-    vpabsb     ymm5,  ymm4
-    vpabsb     ymm11, ymm10
-    vpsignb    ymm6,  ymm6, ymm4
-    vpsignb    ymm7,  ymm7, ymm10
-    vpmaddubsw ymm6,  ymm5, ymm6
-    vpmaddubsw ymm7,  ymm11, ymm7
-    vpmaddwd   ymm6,  ymm6, ymm15
-    vpmaddwd   ymm7,  ymm7, ymm15
-    vcvtdq2ps  ymm6,  ymm6
-    vcvtdq2ps  ymm7,  ymm7
-    vpermilps  ymm8,  ymm12, %3
-    vpermilps  ymm9,  ymm12, %4
-    vfmadd231ps %5, ymm6, ymm8
-    vfmadd231ps %6, ymm7, ymm9
-%endmacro
+%endif
 
 ; ----------------------------------------------------------------------------
 ; void matmul_q4_0_range(const void *W, const float *x, float *out,
@@ -977,9 +1123,15 @@ matmul_q4_0_range:
     jle     .exit
 
     lea     rdx, [rdx + r8 * 4]         ; out_ptr = out + r0 * 4
+%if AVX1
+    vmovdqa xmm15, [rel q8_one16x8]
+    vmovdqa xmm14, [rel q4_mask0f]
+    vmovdqa xmm13, [rel q4_eight]
+%else
     vpbroadcastw ymm15, [rel q8_one16]
     vpbroadcastb ymm14, [rel q4_mask0f]
     vpbroadcastb ymm13, [rel q4_eight]
+%endif
     lea     r11, [rel q8_xq]
     lea     rbp, [rel q8_xs]
     mov     r15, rcx                    ; K
@@ -1012,15 +1164,15 @@ align 16
     Q8_PREFETCH [r8 + r10]              ; ~one row ahead (stream continues)
     Q4A5_GROUP r10, rbx, 0, 1
     Q4A5_GROUP r10 + 32, rbx + 64, 2, 3
-    vphaddd ymm0, ymm0, ymm1
-    vphaddd ymm2, ymm2, ymm3
-    vphaddd ymm0, ymm0, ymm2
-    vextracti128 xmm1, ymm0, 1
-    vpaddd  xmm0, xmm0, xmm1            ; [T0 T1 T2 T3]
-    vcvtdq2ps xmm0, xmm0
+    A5_T4
+%if AVX1
+    vmovq   xmm2, qword [r8 + r9*2]
+    CVTPH2PS4 xmm2, xmm9
+%else
     vcvtph2ps xmm2, qword [r8 + r9*2]
+%endif
     vmulps  xmm2, xmm2, [rbp + r9*4]    ; ws * xs
-    vfmadd231ps xmm10, xmm0, xmm2
+    VFMADD231PS xmm10, xmm0, xmm2, xmm0
     add     rbx, 128
     add     r9, 4
     add     r10, 64
@@ -1031,6 +1183,10 @@ align 16
     cmp     rbx, r15
     jae     .red
     Q4A5_GROUP r10, rbx, 0, 1
+%if AVX1
+    vmovd   xmm12, dword [r8 + r9*2]
+    CVTPH2PS4 xmm12, xmm9
+%endif
     Q4A5_T  0, 0
     Q4A5_T  1, 1
     add     rbx, 64
@@ -1057,6 +1213,7 @@ align 16
     pop     rbx
     ret
 
+%if !AVX1
 
 ; Macro: one Q4_K 64-weight group (2 sub-blocks) x Q8_0 activations.
 ;   %1 = packed offset (from rax + r10), %2 = activation offset (from r11 + rbx),
@@ -1197,9 +1354,13 @@ align 16
     pop     rbx
     ret
 
-; Dispatch for matmul_q8_0_range when g_wq4 != 0: 1 = Q4_0, 2 = Q4_K
-matmul_q4_dispatch:
-    cmp     dword [rel g_wq4], 2
+; Dispatch for matmul_q8_0_range when g_wtype != 0.
+matmul_weight_dispatch:
+%ifdef Q1_CPU
+    cmp     dword [rel g_wtype], WTYPE_Q1_0
+    je      matmul_q1_0_range
+%endif
+    cmp     dword [rel g_wtype], 2
     je      matmul_q4k_range
     jmp     matmul_q4_0_range
 
@@ -1949,7 +2110,9 @@ q8_min_i8:    db -127
 align 16
 q8_one16x8:   times 8 dw 1
 q8_min_i8x16: times 16 db -127
-%endif
+q4_mask0f:    times 16 db 0x0F
+q4_eight:     times 16 db 8
+%else
 q4_mask0f:    db 0x0F
 q4_eight:     db 8
 q8_one8:      db 1
@@ -1958,7 +2121,6 @@ q4k_sh_sc:    dd 0, 2, 4, 6, 8, 10, 12, 14
 q4k_sh_m:     dd 16, 18, 20, 22, 24, 26, 28, 30
 q4k_dw3:      times 8 dd 3
 %ifndef QWEN35
-%if !AVX1
 align 64
 q8r_iota:     dd 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 q8r_plo:      dq 0, 1, 8, 9, 4, 5, 12, 13      ; q8r_vnni_range transpose:
@@ -1966,10 +2128,21 @@ q8r_phi:      dq 2, 3, 10, 11, 6, 7, 14, 15    ; chunks of two registers
 q8r_x80:      db 0x80
 %endif
 %endif
+%ifdef Q1_CPU
+align 32
+q1_byte_lanes:
+    times 8 db 0
+    times 8 db 1
+    times 8 db 2
+    times 8 db 3
+q1_bit_lanes: times 4 db 1, 2, 4, 8, 16, 32, 64, 128
+%endif
 align 8
 q8_xq_ptr:    dq q8_xq                  ; for unit tests (test_q4)
 q8_xs_ptr:    dq q8_xs
+%if !AVX1
 q8_xsum_ptr:  dq q8_xsum
+%endif
 %endif
 
 %if AVX1
@@ -1982,14 +2155,16 @@ f16_magic:     times 4 dd 0x77800000    ; 2^112
 section .bss
 alignb 64
 g_fp16_scales: resd 1
-g_wq4:        resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K (FAST_Q8 only)
+g_wtype:      resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K, 3 = Q1_0
 %if FAST_Q8
 alignb 64
 q8_xq:        resb Q8_MAX_K
 alignb 64
 q8_xs:        resb (Q8_MAX_K / 32) * 4
+%if !AVX1
 alignb 64
 q8_xsum:      resb (Q8_MAX_K / 32) * 4
+%endif
 %ifndef QWEN35
 alignb 64
 q8b_xq:       resb Q8B_MAX_N * Q8B_XQ_STRIDE

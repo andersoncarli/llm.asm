@@ -87,7 +87,6 @@ scripts/ASMBIN_V3.md. Every tensor start is 64-byte aligned. Descriptor slot tab
 """
 
 import argparse
-import contextlib
 import glob
 import json
 import os
@@ -95,6 +94,8 @@ import struct
 import sys
 import time
 import numpy as np
+
+from atomic_output import atomic_output
 
 MAGIC = b"ASML"
 Q4_SEARCH_T = (-8.0, -8.5, -8.25, -7.75, -7.5, -7.25, -7.0, 7.0, 7.25, 7.5, 6.75)
@@ -122,6 +123,8 @@ TOK_HEADER_SIZE = 64
 HT_BITS = 19
 HT_SIZE = 1 << HT_BITS  # 524,288 slots for 151,387 merges (load factor ~0.289)
 HT_MASK = HT_SIZE - 1
+# Bound linear probing even below capacity. Stock Qwen3 needs at most 13 probes.
+MAX_MERGE_PROBES = 128
 FIB_MULT = 0x9E3779B97F4A7C15
 
 
@@ -416,10 +419,6 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
     b2u = bytes_to_unicode()
     u2b = {v: k for k, v in b2u.items()}
 
-    # 1. byte_to_tok[256]
-    byte_to_tok = np.array([vocab[b2u[b]] for b in range(256)], dtype=np.uint32)
-
-    # 2. Raw decoded UTF-8 byte string for every token ID 0..vocab_size-1
     tok_raw = [b""] * vocab_size
     for piece, tid in vocab.items():
         if tid < vocab_size:
@@ -434,7 +433,24 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
                 if int(k) < vocab_size and not tok_raw[int(k)]:
                     tok_raw[int(k)] = v["content"].encode("utf-8")
 
-    tok_offsets = np.zeros(vocab_size + 1, dtype=np.uint32)
+    return pack_tokenizer_blob(vocab, merges, tok_raw)
+
+
+def pack_tokenizer_blob(vocab, merges, tok_raw) -> bytes:
+    """Pack byte-alphabet vocabulary, ranked merges, and decoded pieces for .asmbin."""
+    if len(merges) >= HT_SIZE:
+        raise ExportError(f"tokenizer has {len(merges)} merges; table must have an empty slot")
+
+    # 1. byte_to_tok[256]
+    b2u = bytes_to_unicode()
+    try:
+        byte_to_tok = np.array([vocab[b2u[b]] for b in range(256)], dtype="<u4")
+    except KeyError as e:
+        raise ExportError(f"tokenizer is missing byte symbol {e.args[0]!r}") from e
+
+    # 2. Raw decoded UTF-8 byte strings in token ID order
+    vocab_size = len(tok_raw)
+    tok_offsets = np.zeros(vocab_size + 1, dtype="<u4")
     chunks = []
     cur = 0
     for tid in range(vocab_size):
@@ -454,17 +470,22 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
     max_probe = 0
     total_probes = 0
     for rank, m in enumerate(merges):
-        if isinstance(m, list):
-            a, b = m[0], m[1]
-        else:
-            a, b = m.split(" ")
-        ia = vocab[a]
-        ib = vocab[b]
-        ic = vocab[a + b]
+        pair = m.split(" ") if isinstance(m, str) else m
+        if len(pair) != 2 or not all(pair):
+            raise ExportError(f"tokenizer merge {rank}: expected two nonempty pieces")
+        a, b = pair
+        try:
+            ia, ib, ic = vocab[a], vocab[b], vocab[a + b]
+        except KeyError as e:
+            raise ExportError(f"tokenizer merge {rank}: unknown piece {e.args[0]!r}") from e
         key = (ia << 32) | ib
         slot = ((key * FIB_MULT) & 0xFFFFFFFFFFFFFFFF) >> (64 - HT_BITS)
         probes = 1
         while ht_rank[slot] != 0xFFFFFFFF:
+            if ht_keys[slot] == key:
+                raise ExportError(f"tokenizer merge {rank}: duplicate pair {m!r}")
+            if probes == MAX_MERGE_PROBES:
+                raise ExportError(f"tokenizer merge {rank}: merge table probe limit ({MAX_MERGE_PROBES}) exceeded")
             slot = (slot + 1) & HT_MASK
             probes += 1
         ht_keys[slot] = key
@@ -476,7 +497,7 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
 
     print(
         f"Tokenizer: {len(merges)} merges in {HT_SIZE} slots "
-        f"(load={len(merges)/HT_SIZE:.3f}, avg_probe={total_probes/len(merges):.2f}, max_probe={max_probe}), "
+        f"(load={len(merges)/HT_SIZE:.3f}, avg_probe={total_probes/max(1, len(merges)):.2f}, max_probe={max_probe}), "
         f"tok_bytes={len(tok_bytes):,} B"
     )
 
@@ -518,6 +539,7 @@ MAX_K_V3 = 32768         # the qwen35 kernel's limit (MODEL_MAX_K with -DQWEN35)
 MAX_LAYERS = 255
 TOK_THINK_END = 151668   # highest special token id the engines hardcode
 CHUNK_ELEMS = 1 << 23    # elements quantized per step (bounds peak RAM)
+Q4K_CHUNK_ELEMS = 1 << 18  # the Q4_K scale search holds several arrays per weight
 
 
 def read_config(model_dir: str) -> dict:
@@ -621,18 +643,21 @@ def _qkx_search(x, wts, nmax=15, rmin=-1.0, rdelta=0.1, nstep=20):
     xmin = np.minimum(np.min(x, axis=-1, keepdims=True), 0.0)
     xmax = np.max(x, axis=-1, keepdims=True)
     rng = np.where(xmax - xmin > 0, xmax - xmin, 1.0)
+    centered = x - xmin
+    wx = wts * x
     sw = np.sum(wts, axis=-1, keepdims=True)
-    sx = np.sum(wts * x, axis=-1, keepdims=True)
+    sx = np.sum(wx, axis=-1, keepdims=True)
     best_s = (rng / nmax)
     best_m = xmin
-    q = np.clip(np.rint((x - xmin) * (nmax / rng)), 0, nmax)
+    q = np.clip(np.rint(centered * (nmax / rng)), 0, nmax)
     best_err = np.sum(wts * (best_s * q + best_m - x) ** 2, axis=-1, keepdims=True)
     for k in range(nstep + 1):
         iscale = (rmin + rdelta * k + nmax) / rng
-        l = np.clip(np.rint(iscale * (x - xmin)), 0, nmax)
-        sl = np.sum(wts * l, axis=-1, keepdims=True)
-        sl2 = np.sum(wts * l * l, axis=-1, keepdims=True)
-        sxl = np.sum(wts * x * l, axis=-1, keepdims=True)
+        l = np.clip(np.rint(iscale * centered), 0, nmax)
+        wl = wts * l
+        sl = np.sum(wl, axis=-1, keepdims=True)
+        sl2 = np.sum(wl * l, axis=-1, keepdims=True)
+        sxl = np.sum(wx * l, axis=-1, keepdims=True)
         D = sw * sl2 - sl * sl
         ok = D > 0
         Ds = np.where(ok, D, 1.0)
@@ -686,7 +711,7 @@ def quantize_matrix_q4k_row_split(w: np.ndarray, imp=None) -> bytes:
     if imp is not None:
         assert imp.shape == (K,), f"imatrix shape {imp.shape} != ({K},)"
         imp = np.maximum(imp.astype(np.float32), np.float32(1e-10))
-    rows = max(1, CHUNK_ELEMS // K)
+    rows = max(1, Q4K_CHUNK_ELEMS // K)
     out = b"".join(_quantize_q4k_rows(w[r : r + rows], imp) for r in range(0, M, rows))
     assert len(out) == M * (K // 2 + K // 16)
     return out
@@ -752,7 +777,7 @@ def write_q4k_matrix(out, ck, name: str, expected_shape, imp=None, tied_check=No
         raise ExportError(f"{name}: K={K} is not a multiple of 256 (Q4_K super-block)")
     if imp is not None and getattr(imp, "shape", None) != (K,):
         raise ExportError(f"{name}: imatrix shape {getattr(imp, 'shape', None)} != ({K},)")
-    step = max(1, CHUNK_ELEMS // K)
+    step = max(1, Q4K_CHUNK_ELEMS // K)
     max_diff = 0.0
     for r0 in range(0, M, step):
         r1 = min(M, r0 + step)
@@ -793,26 +818,6 @@ def asmbin_size(c: dict, tok_blob_len: int, scale_dtype: str = "fp16",
         pos = align64(pos + c["vocab_size"] * rs(dim))   # untied lm_head
     return pos
 
-
-@contextlib.contextmanager
-def atomic_output(out_path: str):
-    """Binary output file that appears at out_path only when the block ends
-    without an error. The bytes go to a temporary file in the same directory
-    (same filesystem, so the rename is atomic), which then replaces out_path.
-    On any error the temporary file is removed and an existing out_path keeps
-    its bytes."""
-    tmp_path = f"{out_path}.tmp{os.getpid()}"
-    out = open(tmp_path, "xb")
-    try:
-        with out:
-            yield out
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp_path, out_path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.remove(tmp_path)
-        raise
 
 def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
                  quant: str = "q8_0", embed_quant: str = "q8_0", q4_search: str = "rmse",
